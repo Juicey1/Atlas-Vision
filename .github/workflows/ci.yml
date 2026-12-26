@@ -81,3 +81,20 @@ jobs:
           name: xcodebuild-logs
           path: DerivedData/Logs/Build/*.xcactivitylog
           if-no-files-found: ignore
+      - name: Package unsigned ATLAS Vision IPA
+        if: success()
+        run: |
+          test -f DerivedData/Build/Products/Debug-iphoneos/OpenVision.app/Info.plist
+          mkdir -p Payload
+          ditto DerivedData/Build/Products/Debug-iphoneos/OpenVision.app Payload/OpenVision.app
+          ditto -c -k --keepParent Payload ATLAS-Vision-unsigned.ipa
+          unzip -tq ATLAS-Vision-unsigned.ipa
+
+      - name: Upload ATLAS Vision IPA
+        if: success()
+        uses: actions/upload-artifact@v7
+        with:
+          name: ATLAS-Vision-unsigned
+          path: ATLAS-Vision-unsigned.ipa
+          retention-days: 7
+          if-no-files-found: error
