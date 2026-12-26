@@ -1035,13 +1035,37 @@ final class VoiceAgentViewModel: ObservableObject {
 
         // Check if this is a vision-related command
         // Keywords for "take a photo" - capture and send to OpenClaw
-        let photoKeywords = ["take a photo", "take a picture", "take photo", "take picture",
-                            "capture a photo", "capture photo", "snap a photo", "snap a picture",
-                            "what do you see", "what are you looking at", "look at this",
-                            "what's in front of me", "describe what you see", "what is this",
-                            "what am i looking at", "can you see"]
+        let photoKeywords = [
+    "take a photo", "take a picture",
+    "take photo", "take picture",
+    "capture a photo", "capture photo",
+    "snap a photo", "snap a picture",
+    "what do you see", "what are you looking at",
+    "look at this", "look at what",
+    "what's in front of me", "what is in front of me",
+    "describe what you see", "what is this",
+    "what's this", "what am i looking at",
+    "can you see", "what am i holding",
+    "what's in my hand", "what is in my hand",
+    "what's on the table", "what is on the table",
+    "identify this", "describe this",
+    "look through my glasses",
+    "read this label", "read this part number",
+    "read this fault code", "read this screen",
+    "read this text", "which connector",
+    "what color is this", "does this look damaged",
+    "look at this wiring", "inspect this",
+    "can you identify this", "what does this say"
+]
 
-        let isPhotoCommand = photoKeywords.contains { lowerCommand.contains($0) }
+let normalizedVisionCommand = lowerCommand
+    .replacingOccurrences(of: "’", with: "'")
+
+let isPhotoCommand = photoKeywords.contains {
+    normalizedVisionCommand.contains($0)
+}
+
+   
 
         // Drive whichever backend is selected through the AIBackend protocol — capabilities
         // (localLLM, supportsImageInput) decide the path, not concrete service types.
