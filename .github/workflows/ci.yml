@@ -53,7 +53,8 @@ jobs:
         run: |
           xcodebuild -version
           xcrun --sdk iphoneos --show-sdk-version
-
+          xcodebuild -downloadComponent MetalToolchain
+          xcrun --sdk iphoneos metal --version
       - name: Build for testing
         # mlx-swift ships a build plugin (CudaBuild) and mlx-swift-lm uses Swift macros; Xcode
         # refuses both until a human approves them, which is what the two -skip flags do here.
