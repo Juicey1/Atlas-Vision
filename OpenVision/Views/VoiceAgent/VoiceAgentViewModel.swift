@@ -40,6 +40,8 @@ final class VoiceAgentViewModel: ObservableObject {
     @Published var isLiveVideoMode = false
     /// True when voice recognition is ready (audio engine running)
     @Published var isVoiceReady = false
+    @Published private(set) var isVoiceRecovering = false
+    @Published private(set) var voiceStartupFailed = false
     /// True while a POV demo recording (glasses video + mic audio) is in progress.
     @Published var isRecording = false
     /// Transient status shown after a recording finishes ("Saved to Photos" / a failure). Auto-clears.
@@ -55,6 +57,10 @@ final class VoiceAgentViewModel: ObservableObject {
     private var lastProcessedCommand = ""
     private var lastProcessedAt = Date.distantPast
     private var hasRequestedSpeechAuth = false
+    private var voiceScreenVisible = false
+    private var voiceStartupRetry: Task<Void, Never>?
+    private var voiceStartupGeneration = 0
+    private var voiceStartupError: String?
 
     /// The live-video backend currently driving audio/video (Gemini or OpenAI Realtime).
     /// Set when live video mode starts; used by stop/callbacks so both backends route correctly.
@@ -128,6 +134,7 @@ final class VoiceAgentViewModel: ObservableObject {
     // MARK: - View lifecycle
 
     func onAppear() {
+        voiceScreenVisible = true
         setupVoiceCommandService()
         setupGlassesCallbacks()
         setupMeetingNotesCallbacks()
@@ -141,6 +148,9 @@ final class VoiceAgentViewModel: ObservableObject {
     }
 
     func onDisappear() {
+        voiceScreenVisible = false
+        cancelVoiceStartupRetry()
+        isVoiceReady = false
         voiceCommandService.stopListening()
     }
 
@@ -290,6 +300,7 @@ final class VoiceAgentViewModel: ObservableObject {
             return
         }
 
+        cancelVoiceStartupRetry()
         isSessionActive = true
         agentState = .connecting
 
@@ -354,8 +365,18 @@ final class VoiceAgentViewModel: ObservableObject {
                 // Start voice command listening for speech capture
                 if voiceCommandService.authorizationStatus == .authorized {
                     if !voiceCommandService.isListening {
-                        try? voiceCommandService.startListening()
+                        do {
+                            try voiceCommandService.startListening()
+                        } catch {
+                            errorMessage = error.localizedDescription
+                            isVoiceReady = false
+                            isSessionActive = false
+                            agentState = .idle
+                            startWakeWordListening()
+                            return
+                        }
                     }
+                    isVoiceReady = voiceCommandService.isListening
                     // Put in listening mode (not waiting for wake word)
                     voiceCommandService.enterConversationMode()
                 } else {
@@ -552,6 +573,7 @@ final class VoiceAgentViewModel: ObservableObject {
             startWakeWordListening()
         } else {
             print("[VoiceAgent] Speech recognition not authorized")
+            voiceStartupFailed = true
             errorMessage = "Speech recognition not authorized. Please enable in Settings."
         }
     }
@@ -883,21 +905,80 @@ final class VoiceAgentViewModel: ObservableObject {
         }
     }
 
-    /// Start listening for wake word
+    /// Initial audio activation can fail while Bluetooth or the microphone is settling.
+    /// Keep startup attempts bounded, and never re-open the mic after leaving this screen.
+    private func cancelVoiceStartupRetry() {
+        voiceStartupGeneration += 1
+        voiceStartupRetry?.cancel()
+        voiceStartupRetry = nil
+        isVoiceRecovering = false
+    }
+
+    private func canStartWakeWord() -> Bool {
+        voiceScreenVisible && settingsManager.settings.wakeWordEnabled
+            && voiceCommandService.authorizationStatus == .authorized
+            && !voiceCommandService.isSuspended && !meetingNotes.isActive
+            && !isLiveVideoMode && (!isSessionActive || agentState == .listening)
+    }
+
+    func retryVoiceStartup() {
+        cancelVoiceStartupRetry()
+        // If authorization is denied, retries must not bypass the system permission.
+        guard voiceCommandService.authorizationStatus == .authorized else {
+            voiceStartupFailed = true
+            errorMessage = "Enable Speech Recognition and Microphone in iPhone Settings."
+            return
+        }
+        startWakeWordListening()
+    }
+
     private func startWakeWordListening() {
-        guard settingsManager.settings.wakeWordEnabled else { return }
-        guard voiceCommandService.authorizationStatus == .authorized else { return }
-
-        // Configure audio for glasses before starting to listen
-        configureAudioForGlasses()
-
-        do {
-            try voiceCommandService.startListening()
-            isVoiceReady = true
-            print("[VoiceAgent] Started wake word listening - READY")
-        } catch {
-            print("[VoiceAgent] Failed to start listening: \(error)")
-            errorMessage = error.localizedDescription
+        guard canStartWakeWord(), voiceStartupRetry == nil else { return }
+        voiceStartupFailed = false
+        let generation = voiceStartupGeneration
+        isVoiceRecovering = true
+        voiceStartupRetry = Task { @MainActor [weak self] in
+            // Initial attempt plus four spaced retries; keep the normal preferred route.
+            for delay in [0, 1, 2, 3, 4] {
+                if delay > 0 {
+                    try? await Task.sleep(nanoseconds: UInt64(delay) * 1_000_000_000)
+                }
+                guard let self, !Task.isCancelled,
+                      generation == self.voiceStartupGeneration else { return }
+                guard self.canStartWakeWord() else {
+                    self.voiceStartupRetry = nil
+                    self.isVoiceRecovering = false
+                    return
+                }
+                do {
+                    if !self.voiceCommandService.isListening {
+                        self.configureAudioForGlasses()
+                        try self.voiceCommandService.startListening()
+                    }
+                    guard self.voiceCommandService.isListening else {
+                        throw VoiceCommandError.audioEngineUnavailable
+                    }
+                    self.isVoiceReady = true
+                    if self.isSessionActive { self.voiceCommandService.enterConversationMode() }
+                    self.voiceStartupFailed = false
+                    if self.errorMessage == self.voiceStartupError { self.errorMessage = nil }
+                    self.voiceStartupError = nil
+                    self.isVoiceRecovering = false
+                    self.voiceStartupRetry = nil
+                    print("[ATLAS V4] Wake listener ready")
+                    return
+                } catch {
+                    self.isVoiceReady = false
+                    self.voiceStartupError = error.localizedDescription
+                    self.errorMessage = self.voiceStartupError
+                    MetricsCollector.shared.count("atlas_voice_start_failure")
+                }
+            }
+            guard let self, !Task.isCancelled,
+                  generation == self.voiceStartupGeneration else { return }
+            self.isVoiceRecovering = false
+            self.voiceStartupFailed = true
+            self.voiceStartupRetry = nil
         }
     }
 
@@ -2226,6 +2307,7 @@ final class VoiceAgentViewModel: ObservableObject {
         visionCaptureInProgress = true
         defer { visionCaptureInProgress = false }
         let generation = conversationGeneration
+        let captureStarted = ProcessInfo.processInfo.systemUptime
         lastVisionImageData = nil
         lastVisionImageInfo = ""
         errorMessage = nil
@@ -2276,6 +2358,9 @@ final class VoiceAgentViewModel: ObservableObject {
         }
         guard !Task.isCancelled, generation == conversationGeneration else { return }
 
+        let captureSeconds = ProcessInfo.processInfo.systemUptime - captureStarted
+        MetricsCollector.shared.markFrameGrab(seconds: captureSeconds)
+        NSLog("[ATLAS V4] Capture + stream shutdown: %.2f s", captureSeconds)
         guard let imageData, let image = UIImage(data: imageData), let pixels = image.cgImage else {
             lastVisionImageInfo = "Capture failed"
             errorMessage = "Couldn't capture a usable photo. Keep your head still and try again."
@@ -2286,8 +2371,9 @@ final class VoiceAgentViewModel: ObservableObject {
         // Preview and payload refer to the SAME bytes. Image dimensions are decoded pixels,
         // not UIKit points. No disk write or Photos-library save is performed here.
         lastVisionImageInfo = "\(source) • \(pixels.width) × \(pixels.height) px • \(imageData.count / 1024) KB"
+        lastVisionImageInfo += String(format: " • Camera %.2fs", captureSeconds)
         lastVisionImageData = imageData
-        NSLog("[ATLAS V3] Sending %@", lastVisionImageInfo)
+        NSLog("[ATLAS V4] Sending %@", lastVisionImageInfo)
         do {
             let visionPrompt = visionPromptFromCommand(prompt)
             backendTurnGeneration = generation

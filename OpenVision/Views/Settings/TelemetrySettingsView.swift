@@ -100,6 +100,7 @@ struct TelemetrySettingsView: View {
     private func stageBreakdown(_ turn: TurnTimeline) -> String {
         var parts: [String] = []
         if let v = turn.commitDuration { parts.append(String(format: "commit %.2f", v)) }
+        if let v = turn.frameGrabSeconds { parts.append(String(format: "camera %.2f", v)) }
         if let v = turn.timeToFirstToken { parts.append(String(format: "ttft %.2f", v)) }
         if let v = turn.generationDuration { parts.append(String(format: "gen %.2f", v)) }
         if let v = turn.ttsLeadIn { parts.append(String(format: "tts %.2f", v)) }

@@ -48,7 +48,7 @@ struct VoiceAgentView: View {
                 Button {
                     showVisionPreview = true
                 } label: {
-                    Label("V3 · Last vision image", systemImage: "photo")
+                    Label("V4 · Last vision image", systemImage: "photo")
                         .font(.caption.weight(.semibold))
                         .foregroundStyle(.white)
                         .padding(.horizontal, 12)
@@ -359,10 +359,14 @@ struct VoiceAgentView: View {
                             Text("Say \"\(settingsManager.settings.wakeWord)\" or tap the orb")
                                 .font(.subheadline)
                                 .foregroundColor(Theme.textSecondary)
+                        } else if viewModel.voiceStartupFailed {
+                            Button("Retry voice") { viewModel.retryVoiceStartup() }
+                                .font(.subheadline.weight(.semibold))
+                                .foregroundColor(Theme.accent)
                         } else {
                             HStack(spacing: 8) {
                                 ProgressView().tint(Theme.accent).scaleEffect(0.8)
-                                Text("Initializing voice…")
+                                Text(viewModel.isVoiceRecovering ? "Connecting to voice…" : "Initializing voice…")
                                     .font(.subheadline)
                                     .foregroundColor(Theme.textSecondary)
                             }
