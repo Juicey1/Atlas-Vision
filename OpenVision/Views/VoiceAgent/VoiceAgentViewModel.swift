@@ -44,6 +44,10 @@ final class VoiceAgentViewModel: ObservableObject {
     @Published var isRecording = false
     /// Transient status shown after a recording finishes ("Saved to Photos" / a failure). Auto-clears.
     @Published var recordingStatus: String?
+    /// V3: exact most recent vision payload in memory, never placed in photo history.
+    @Published private(set) var lastVisionImageData: Data?
+    @Published private(set) var lastVisionImageInfo = ""
+    private var visionCaptureInProgress = false
 
     // MARK: - Internal state
 
@@ -1036,36 +1040,34 @@ final class VoiceAgentViewModel: ObservableObject {
         // Check if this is a vision-related command
         // Keywords for "take a photo" - capture and send to OpenClaw
         let photoKeywords = [
-    "take a photo", "take a picture",
-    "take photo", "take picture",
-    "capture a photo", "capture photo",
-    "snap a photo", "snap a picture",
-    "what do you see", "what are you looking at",
-    "look at this", "look at what",
-    "what's in front of me", "what is in front of me",
-    "describe what you see", "what is this",
-    "what's this", "what am i looking at",
-    "can you see", "what am i holding",
-    "what's in my hand", "what is in my hand",
-    "what's on the table", "what is on the table",
-    "identify this", "describe this",
-    "look through my glasses",
-    "read this label", "read this part number",
-    "read this fault code", "read this screen",
-    "read this text", "which connector",
-    "what color is this", "does this look damaged",
-    "look at this wiring", "inspect this",
-    "can you identify this", "what does this say"
-]
-
-let normalizedVisionCommand = lowerCommand
-    .replacingOccurrences(of: "’", with: "'")
-
-let isPhotoCommand = photoKeywords.contains {
-    normalizedVisionCommand.contains($0)
-}
-
-   
+            "take a photo", "take a picture",
+            "take photo", "take picture",
+            "capture a photo", "capture photo",
+            "snap a photo", "snap a picture",
+            "what do you see", "what are you looking at",
+            "look at this", "look at what",
+            "what's in front of me", "what is in front of me",
+            "describe what you see", "what is this",
+            "what's this", "what am i looking at",
+            "can you see", "what am i holding",
+            "what's in my hand", "what is in my hand",
+            "what's on the table", "what is on the table",
+            "identify this", "describe this",
+            "look through my glasses",
+            "read this label", "read this part number",
+            "read this fault code", "read this screen",
+            "read this text", "which connector",
+            "what color is this", "does this look damaged",
+            "look at this wiring", "inspect this",
+            "can you identify this", "what does this say",
+            "read the text", "read the title", "name of this book",
+            "name of the book", "title of this book", "read this book"
+        ]
+        let normalizedVisionCommand = lowerCommand
+            .replacingOccurrences(of: "’", with: "'")
+        let isPhotoCommand = photoKeywords.contains {
+            normalizedVisionCommand.contains($0)
+        }
 
         // Drive whichever backend is selected through the AIBackend protocol — capabilities
         // (localLLM, supportsImageInput) decide the path, not concrete service types.
@@ -2220,119 +2222,136 @@ let isPhotoCommand = photoKeywords.contains {
     }
 
     private func captureAndSendPhoto(withPrompt prompt: String) async {
-        // Try to get an image from various sources
-        var imageData: Data?
-        var startedStreamingForPhoto = false
+        guard !visionCaptureInProgress else { return }
+        visionCaptureInProgress = true
+        defer { visionCaptureInProgress = false }
+        let generation = conversationGeneration
+        lastVisionImageData = nil
+        lastVisionImageInfo = ""
+        errorMessage = nil
 
-        // Start streaming if glasses are registered but not streaming. `startStreaming()` only
-        // returns after `session.start()` completes (isStreaming is already true here), so the
-        // old "poll up to 3s for isStreaming" loop + fixed 500ms sleep were dead weight that just
-        // kept the LED on longer. freshLiveFrame() below already waits for the first real frame,
-        // so drop the artificial delay entirely.
-        if glassesManager.isRegistered && !glassesManager.isStreaming {
-            print("[VoiceAgent] Starting glasses camera stream for photo...")
-            await glassesManager.startStreaming()
-            startedStreamingForPhoto = true
+        // Do not take over the camera if it is already being used for live video or recording.
+        let preserveStream = isLiveVideoMode || isRecording
+        var imageData: Data?
+        var source = "Video frame (fallback)"
+        if !preserveStream && glassesManager.isRegistered {
+            // SDK 0.9 stills are limited by the SDK, but preserve the original JPEG bytes.
+            // Wait for fresh video before triggering the shutter; isStreaming alone does not
+            // establish that the camera has delivered a real frame.
+            for attempt in 0..<2 {
+                guard !Task.isCancelled, generation == conversationGeneration else { break }
+                if !glassesManager.isStreaming {
+                    await glassesManager.startStreaming(forStillPhoto: attempt == 0)
+                }
+                if await waitForFreshVisionFrame(seconds: 3.0) != nil {
+                    try? await Task.sleep(nanoseconds: 350_000_000)
+                    guard !Task.isCancelled, generation == conversationGeneration else { break }
+                    if let still = await capturePhotoFromGlasses(generation: generation) {
+                        imageData = still
+                        source = "Still photo"
+                        break
+                    }
+                }
+                // A new stream prevents a late photo from the first attempt being accepted.
+                if attempt == 0 && !isRecording && !isLiveVideoMode
+                    && !Task.isCancelled && generation == conversationGeneration {
+                    NSLog("[ATLAS V3] Still capture failed; restarting once")
+                    await glassesManager.stopStreaming()
+                    try? await Task.sleep(nanoseconds: 400_000_000)
+                }
+            }
         }
 
-        // Capture straight from the live video stream. The glasses' one-shot photo API
-        // (session.capturePhoto) doesn't reliably deliver on this model/SDK — it times out
-        // after 5s — whereas a live frame is available immediately. freshLiveFrame() ensures
-        // the stream is running, waits for a fresh frame, and restarts a stalled stream.
-        imageData = await freshLiveFrame()
+        guard !Task.isCancelled, generation == conversationGeneration else { return }
+        if imageData == nil {
+            imageData = await freshLiveFrame(
+                allowRestart: !isRecording && !isLiveVideoMode
+            )
+        }
 
-        NSLog("[OV] captureAndSendPhoto result: %@ (streaming=%@, registered=%@)",
-              imageData == nil ? "NO IMAGE" : "\(imageData!.count) bytes",
-              glassesManager.isStreaming ? "yes" : "no",
-              glassesManager.isRegistered ? "yes" : "no")
-
-        // "Click and go": now that we have the photo, turn the glasses camera off immediately —
-        // before the (multi-second) model inference — so the LED doesn't stay on. Repeat photo
-        // commands restart the camera reliably via freshLiveFrame(). Skip in live video mode.
-        if imageData != nil && glassesManager.isStreaming && !isLiveVideoMode {
-            NSLog("[OV] photo captured — stopping camera (click and go)")
+        guard !Task.isCancelled, generation == conversationGeneration else { return }
+        // Shut down a one-shot camera session whether capture succeeded or not.
+        if !preserveStream && !isRecording && !isLiveVideoMode {
             await glassesManager.stopStreaming()
         }
+        guard !Task.isCancelled, generation == conversationGeneration else { return }
 
-        // Send with or without image
+        guard let imageData, let image = UIImage(data: imageData), let pixels = image.cgImage else {
+            lastVisionImageInfo = "Capture failed"
+            errorMessage = "Couldn't capture a usable photo. Keep your head still and try again."
+            speakResponse("I couldn't get a photo from the glasses. Please try again.")
+            return
+        }
+
+        // Preview and payload refer to the SAME bytes. Image dimensions are decoded pixels,
+        // not UIKit points. No disk write or Photos-library save is performed here.
+        lastVisionImageInfo = "\(source) • \(pixels.width) × \(pixels.height) px • \(imageData.count / 1024) KB"
+        lastVisionImageData = imageData
+        NSLog("[ATLAS V3] Sending %@", lastVisionImageInfo)
         do {
-            if let imageData = imageData {
-                // The image is attached, so strip the "take a picture" wording — otherwise the
-                // VLM replies "I can't take photos / please provide an image" before describing.
-                let visionPrompt = visionPromptFromCommand(prompt)
-                NSLog("[OV] Sending message with photo (%d bytes), prompt: \"%@\"", imageData.count, visionPrompt)
-                try await sendPromptToActiveBackend(visionPrompt, imageData: imageData)
-            } else {
-                NSLog("[OV] No image available — capture returned nil; NOT sending to model")
-                // Don't send a degraded text-only prompt to the model — that's what makes it
-                // reply "please provide an image". Tell the user directly and stop.
-                errorMessage = "Couldn't capture a photo (streaming: \(glassesManager.isStreaming ? "on" : "off"), registered: \(glassesManager.isRegistered ? "yes" : "no")). Try again."
-                speakResponse("I couldn't get a photo from the glasses. Please try again.")
-            }
+            let visionPrompt = visionPromptFromCommand(prompt)
+            backendTurnGeneration = generation
+            try await sendPromptToActiveBackend(visionPrompt, imageData: imageData)
         } catch {
             print("[VoiceAgent] Failed to send: \(error)")
             errorMessage = "Failed to send: \(error.localizedDescription)"
             agentState = isSessionActive ? .listening : .idle
-
-            // Stop streaming on error if we started it for this photo
-            if startedStreamingForPhoto && glassesManager.isStreaming {
-                await glassesManager.stopStreaming()
-            }
         }
     }
 
-    /// Capture photo from glasses and return the data
-    private func capturePhotoFromGlasses() async -> Data? {
-        // Clear any stale photo before requesting a fresh capture.
+    /// Capture a fresh in-stream JPEG. Never re-encode the still photo.
+    private func capturePhotoFromGlasses(generation: Int) async -> Data? {
         glassesManager.lastPhotoData = nil
-        NSLog("[OV] capturePhotoFromGlasses: requesting capture (streaming=%@)", glassesManager.isStreaming ? "yes" : "no")
-        await glassesManager.capturePhoto()
-
-        // Wait for photo data to appear (poll for up to 5 seconds)
-        for _ in 0..<50 {
-            if let photoData = glassesManager.lastPhotoData {
+        guard await glassesManager.capturePhoto() else { return nil }
+        for _ in 0..<60 {
+            guard !Task.isCancelled, generation == conversationGeneration,
+                  glassesManager.isStreaming else { return nil }
+            if let photo = glassesManager.lastPhotoData {
                 glassesManager.lastPhotoData = nil
-                NSLog("[OV] Photo captured: %d bytes", photoData.count)
-                return photoData
-            }
-            try? await Task.sleep(nanoseconds: 100_000_000) // 100ms
-        }
-
-        NSLog("[OV] Photo capture TIMED OUT after 5s")
-        return nil
-    }
-
-    /// Force a fresh live video frame, restarting the stream if it has stalled.
-    /// More reliable than the one-shot photo capture for repeated requests in a session.
-    private func freshLiveFrame() async -> Data? {
-        guard glassesManager.isRegistered else { return nil }
-        if !glassesManager.isStreaming {
-            await glassesManager.startStreaming()
-        }
-        // Wait for a NEW frame (clear first so we don't reuse a stale one).
-        glassesManager.lastFrame = nil
-        for _ in 0..<25 { // up to ~2.5s
-            if let f = glassesManager.lastFrame {
-                NSLog("[OV] fresh live frame acquired")
-                return f.jpegData(compressionQuality: 0.8)
+                // Verify JPEG signature and that UIKit can decode the image.
+                if photo.starts(with: [0xFF, 0xD8]), UIImage(data: photo) != nil {
+                    return photo
+                }
+                return nil
             }
             try? await Task.sleep(nanoseconds: 100_000_000)
         }
-        // Stream appears stalled — restart it once and retry.
-        NSLog("[OV] live frame stalled — restarting stream")
+        NSLog("[ATLAS V3] Still capture timed out")
+        return nil
+    }
+
+    /// Wait for a newly delivered frame, not a stale image from a previous command.
+    private func waitForFreshVisionFrame(seconds: TimeInterval) async -> UIImage? {
+        let previousFrame = glassesManager.lastFrameTime
+        let deadline = Date().addingTimeInterval(seconds)
+        while Date() < deadline && !Task.isCancelled {
+            if glassesManager.lastFrameTime > previousFrame,
+               let frame = glassesManager.lastFrame {
+                return frame
+            }
+            try? await Task.sleep(nanoseconds: 100_000_000)
+        }
+        return nil
+    }
+
+    /// Fallback only: use a fresh video frame, encode at higher JPEG quality, and
+    /// allow one recovery restart if the stream is not shared with a live activity.
+    private func freshLiveFrame(allowRestart: Bool) async -> Data? {
+        guard glassesManager.isRegistered, !Task.isCancelled else { return nil }
+        if !glassesManager.isStreaming {
+            await glassesManager.startStreaming(forStillPhoto: true)
+        }
+        if let frame = await waitForFreshVisionFrame(seconds: 3.0) {
+            return frame.jpegData(compressionQuality: 0.95)
+        }
+        guard allowRestart, !isRecording, !isLiveVideoMode, !Task.isCancelled else { return nil }
         await glassesManager.stopStreaming()
         try? await Task.sleep(nanoseconds: 400_000_000)
+        guard !Task.isCancelled else { return nil }
+        // Restore the original working V2 medium/30 configuration if high mode stalled.
         await glassesManager.startStreaming()
-        glassesManager.lastFrame = nil
-        for _ in 0..<30 { // up to ~3s
-            if let f = glassesManager.lastFrame {
-                NSLog("[OV] fresh live frame acquired after restart")
-                return f.jpegData(compressionQuality: 0.8)
-            }
-            try? await Task.sleep(nanoseconds: 100_000_000)
-        }
-        NSLog("[OV] freshLiveFrame: STILL no frame after restart")
-        return nil
+        let frame = await waitForFreshVisionFrame(seconds: 3.0)
+        return frame?.jpegData(compressionQuality: 0.95)
     }
 
     // MARK: - Glasses Video Integration

@@ -15,6 +15,7 @@ struct VoiceAgentView: View {
     // MARK: - ViewModel
 
     @StateObject private var viewModel = VoiceAgentViewModel()
+    @State private var showVisionPreview = false
 
     // MARK: - Observed services
     // Only the services whose @Published state the body reacts to directly. They are the same
@@ -44,6 +45,17 @@ struct VoiceAgentView: View {
             VStack(spacing: 0) {
                 topBar
                     .padding(.top, 8)
+                Button {
+                    showVisionPreview = true
+                } label: {
+                    Label("V3 · Last vision image", systemImage: "photo")
+                        .font(.caption.weight(.semibold))
+                        .foregroundStyle(.white)
+                        .padding(.horizontal, 12)
+                        .padding(.vertical, 7)
+                        .background(Capsule().fill(.black.opacity(0.55)))
+                }
+                .padding(.top, 8)
                 // Document-focus pill: visible whenever a document is "open" so the mode is never
                 // silently steering answers. Tap to release focus.
                 if let doc = documentFocus.activeDocument {
@@ -104,6 +116,49 @@ struct VoiceAgentView: View {
         .animation(.easeInOut(duration: 0.3), value: viewModel.agentState)
         .animation(.easeInOut(duration: 0.35), value: viewModel.userTranscript.isEmpty)
         .animation(.easeInOut(duration: 0.35), value: viewModel.aiTranscript.isEmpty)
+        .sheet(isPresented: $showVisionPreview) {
+            NavigationStack {
+                ScrollView {
+                    VStack(spacing: 16) {
+                        if let bytes = viewModel.lastVisionImageData,
+                           let image = UIImage(data: bytes) {
+                            Text(viewModel.lastVisionImageInfo)
+                                .font(.subheadline.monospacedDigit())
+                                .multilineTextAlignment(.center)
+                            Image(uiImage: image)
+                                .resizable()
+                                .aspectRatio(contentMode: .fit)
+                                .frame(width: 340)
+                            // Expanded rendering can be larger than the display.
+                            // Scroll horizontally and vertically to inspect fine text.
+                            Text("Expanded detail (scroll to inspect)")
+                                .font(.caption)
+                            if let pixels = image.cgImage {
+                                ScrollView(.horizontal) {
+                                    Image(uiImage: image)
+                                        .resizable()
+                                        .aspectRatio(contentMode: .fit)
+                                        .frame(width: CGFloat(max(pixels.width, pixels.height)))
+                                }
+                            }
+                        } else {
+                            Text(viewModel.lastVisionImageInfo.isEmpty
+                                 ? "Ask a camera question first."
+                                 : viewModel.lastVisionImageInfo)
+                                .foregroundStyle(.secondary)
+                        }
+                    }
+                    .padding()
+                }
+                .navigationTitle("Last vision image")
+                .navigationBarTitleDisplayMode(.inline)
+                .toolbar {
+                    ToolbarItem(placement: .confirmationAction) {
+                        Button("Done") { showVisionPreview = false }
+                    }
+                }
+            }
+        }
         .onAppear { viewModel.onAppear() }
         .onDisappear { viewModel.onDisappear() }
         .task {

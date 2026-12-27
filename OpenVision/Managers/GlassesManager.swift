@@ -49,6 +49,7 @@ final class GlassesManager: ObservableObject {
     // hardware, camera.stream carries frames. Stopping the camera cascades to the stream.
     private var deviceSession: DeviceSession?
     private var camera: Camera?
+    private var streamGeneration = UUID()
 
     // Listener tokens (retained to keep subscriptions active)
     private var registrationTask: Task<Void, Never>?
@@ -124,7 +125,7 @@ final class GlassesManager: ObservableObject {
     // MARK: - Streaming
 
     /// Start camera streaming from glasses
-    func startStreaming() async {
+    func startStreaming(forStillPhoto: Bool = false) async {
         guard isRegistered else {
             errorMessage = "Not registered with Meta AI"
             print("[GlassesManager] Cannot start streaming - not registered")
@@ -186,8 +187,8 @@ final class GlassesManager: ObservableObject {
 
         let config = StreamConfiguration(
             videoCodec: .raw,
-            resolution: .medium,
-            frameRate: 30
+            resolution: forStillPhoto ? .high : .medium,
+            frameRate: forStillPhoto ? 15 : 30
         )
 
         do {
@@ -271,6 +272,7 @@ final class GlassesManager: ObservableObject {
         camera = nil
         deviceSession = nil
         isStreaming = false
+        lastPhotoData = nil
         lastFrame = nil
         lastFrameTime = .distantPast
 
@@ -278,10 +280,11 @@ final class GlassesManager: ObservableObject {
     }
 
     /// Capture a photo from the glasses camera
-    func capturePhoto() async {
+    @discardableResult
+    func capturePhoto() async -> Bool {
         guard isStreaming, let stream = camera?.stream else {
             errorMessage = "Streaming must be active to capture photos"
-            return
+            return false
         }
 
         print("[GlassesManager] Capturing photo")
@@ -291,7 +294,9 @@ final class GlassesManager: ObservableObject {
         if !stream.capturePhoto(format: .jpeg) {
             errorMessage = "Failed to start photo capture"
             print("[GlassesManager] capturePhoto returned false")
+            return false
         }
+        return true
     }
 
     // MARK: - Private Methods
@@ -325,9 +330,12 @@ final class GlassesManager: ObservableObject {
     }
 
     private func setupStreamListeners(stream: MWDATCamera.Stream) {
+        streamGeneration = UUID()
+        let generation = streamGeneration
         // State listener
         stateListenerToken = stream.statePublisher.listen { [weak self] state in
             Task { @MainActor in
+                guard self?.streamGeneration == generation else { return }
                 switch state {
                 case .streaming:
                     self?.isStreaming = true
@@ -342,6 +350,7 @@ final class GlassesManager: ObservableObject {
         // Video frame listener
         videoFrameListenerToken = stream.videoFramePublisher.listen { [weak self] frame in
             Task { @MainActor in
+                guard self?.streamGeneration == generation else { return }
                 // Hand the raw sample buffer to the recorder (if any). SessionRecorder immediately
                 // hops it onto its own writer queue, so this stays cheap even at 30fps.
                 self?.onVideoSampleBuffer?(frame.sampleBuffer)
@@ -356,6 +365,7 @@ final class GlassesManager: ObservableObject {
         // Photo data listener
         photoDataListenerToken = stream.photoDataPublisher.listen { [weak self] photoData in
             Task { @MainActor in
+                guard self?.streamGeneration == generation else { return }
                 let data = photoData.data
                 self?.lastPhotoData = data
                 self?.onPhotoCaptured?(data)
@@ -366,6 +376,7 @@ final class GlassesManager: ObservableObject {
         // Error listener
         errorListenerToken = stream.errorPublisher.listen { [weak self] error in
             Task { @MainActor in
+                guard self?.streamGeneration == generation else { return }
                 // The raw video codec pauses by design when the app leaves the foreground
                 // (screen lock, app switch) and the SDK reports that as a scary-sounding
                 // error ("Critical error, the stream should end" — issue #55). Only alert
@@ -400,6 +411,7 @@ final class GlassesManager: ObservableObject {
     }
 
     private func cleanupStreamListeners() {
+        streamGeneration = UUID()
         stateListenerToken = nil
         videoFrameListenerToken = nil
         photoDataListenerToken = nil
