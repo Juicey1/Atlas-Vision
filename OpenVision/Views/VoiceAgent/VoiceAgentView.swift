@@ -48,7 +48,7 @@ struct VoiceAgentView: View {
                 Button {
                     showVisionPreview = true
                 } label: {
-                    Label("V4 · Last vision image", systemImage: "photo")
+                    Label("V5 · Last vision image", systemImage: "photo")
                         .font(.caption.weight(.semibold))
                         .foregroundStyle(.white)
                         .padding(.horizontal, 12)

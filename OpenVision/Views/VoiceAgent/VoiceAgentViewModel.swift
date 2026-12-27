@@ -1118,37 +1118,10 @@ final class VoiceAgentViewModel: ObservableObject {
 
         agentState = .thinking
 
-        // Check if this is a vision-related command
-        // Keywords for "take a photo" - capture and send to OpenClaw
-        let photoKeywords = [
-            "take a photo", "take a picture",
-            "take photo", "take picture",
-            "capture a photo", "capture photo",
-            "snap a photo", "snap a picture",
-            "what do you see", "what are you looking at",
-            "look at this", "look at what",
-            "what's in front of me", "what is in front of me",
-            "describe what you see", "what is this",
-            "what's this", "what am i looking at",
-            "can you see", "what am i holding",
-            "what's in my hand", "what is in my hand",
-            "what's on the table", "what is on the table",
-            "identify this", "describe this",
-            "look through my glasses",
-            "read this label", "read this part number",
-            "read this fault code", "read this screen",
-            "read this text", "which connector",
-            "what color is this", "does this look damaged",
-            "look at this wiring", "inspect this",
-            "can you identify this", "what does this say",
-            "read the text", "read the title", "name of this book",
-            "name of the book", "title of this book", "read this book"
-        ]
-        let normalizedVisionCommand = lowerCommand
-            .replacingOccurrences(of: "’", with: "'")
-        let isPhotoCommand = photoKeywords.contains {
-            normalizedVisionCommand.contains($0)
-        }
+        // Route natural visual questions without an extra cloud request.
+        // Ordinary technical questions remain text-only unless they refer to a current scene.
+        let isPhotoCommand = Self.requiresFreshImage(command)
+        NSLog("[ATLAS V5] Intent: %@", isPhotoCommand ? "fresh image" : "text")
 
         // Drive whichever backend is selected through the AIBackend protocol — capabilities
         // (localLLM, supportsImageInput) decide the path, not concrete service types.
@@ -1887,11 +1860,49 @@ final class VoiceAgentViewModel: ObservableObject {
         }
     }
 
+    /// Fast, local first-pass intent routing. Deliberately does not match bare technical
+    /// nouns ("connector", "voltage", "waveform"): asking about a concept is not a camera request.
+    /// No speculative frame is sent for uncertain phrases. Users can always say "look at this".
+    private static func requiresFreshImage(_ command: String) -> Bool {
+        let normalized = command.lowercased()
+            .replacingOccurrences(of: "’", with: "'")
+            .replacingOccurrences(of: "'", with: "")
+            .replacingOccurrences(of: #"[^\p{L}\p{N}]+"#, with: " ", options: .regularExpression)
+            .trimmingCharacters(in: .whitespacesAndNewlines)
+
+        // Explicit requests not to use the camera override positive visual wording.
+        if normalized.range(of: #"\b(?:dont|do not|never) (?:use (?:the |my )?camera|take (?:a |any )?(?:photo|picture)|capture (?:a |any )?(?:photo|picture))\b|\bwithout (?:using (?:the |my )?camera|taking (?:a |any )?(?:photo|picture))\b"#,
+                            options: .regularExpression) != nil {
+            return false
+        }
+
+        let patterns = [
+            // Explicit capture or observation requests (not "look up", "look into").
+            #"\b(?:take|snap|capture) (?:a |another |new )?(?:photo|picture|image)\b"#,
+            #"\b(?:look at (?:this|that|what|the|my|these|those)|look through my glasses|look closely at|inspect (?:this|that|these|those|the|my))\b"#,
+            #"\b(?:what (?:do|can) you see|what are you looking at|am i (?:looking at|holding|pointing at|pointing to)|describe (?:what you see|the scene|the view)|can you see (?!if\b|whether\b|the difference between\b))"#,
+            #"\bcan you see$"#,
+            // References to physically present things, independent of their technical domain.
+            #"\b(?:im|i am|were|we are) (?:looking at|holding|pointing at|pointing to|showing you|wearing)\b"#,
+            #"\b(?:in front of me|in my hand|in my hands|on my (?:screen|desk|bench|workbench|scope|oscilloscope|meter|multimeter|laptop|monitor|phone)|through my glasses|in this (?:image|photo|picture|view|scene)|right here)\b"#,
+            #"\b(?:(?:what|which|where) (?:is|are|was|were)|whats) (?:this|that|these|those)\b"#,
+            #"\b(?:identify|describe|read|recognize|recognise|examine|check|inspect|analyze|analyse|compare|assess|measure|count|locate|spot|diagnose) (?:this|that|these|those)\b"#,
+            #"\b(?:what|which) (?:brand|make|model|type|kind|size|color|colour|rating|value|number) (?:is|are) (?:this|that|these|those)\b"#,
+            // Technical object references. A question about "this technique" is not enough.
+            #"\b(?:this|that|these|those) (?:[a-z0-9]+ ){0,2}(?:wire|wires|wiring|pin|pins|terminal|terminals|connector|connectors|plug|socket|harness|circuit|board|pcb|fuse|relay|sensor|actuator|component|part|module|motor|bearing|gear|valve|pump|hose|belt|bolt|fastener|label|sticker|marking|markings|diagram|schematic|waveform|trace|graph|plot|reading|measurement|display|screen|code|fault|leak|crack|damage|corrosion|joint|solder|resistor|capacitor|diode|transistor|switch|connector housing|book|guitar|object|item|tool|device|symbol|icon|text|number|title|sign|document|page|engine|transmission|battery|alternator|compressor|shaft|housing|assembly|bracket|mount|bushing|rotor|caliper|wheel|tire|tyre|seal|gasket|contact|busbar|bus bar|oscilloscope|scope|meter|multimeter|gauge|pressure gauge|test point|signal|pattern|panel|filter|pipe|tube|fracture|surface|weld|thread|flange|coupling|gearbox|inverter|contactor|transformer|breaker|solenoid|piston|cylinder|spring|screw|nut|washer|clamp|coupler)\b"#,
+            #"\b(?:does|do|is|are) (?:this|that|these|those)\b.{0,65}\b(?:look|appear|visible|damaged|broken|bent|burnt|burned|cracked|corroded|leaking|discolored|discoloured|loose|misaligned|connected|seated|normal)\b"#,
+            #"\b(?:read|transcribe|make out) (?:the |a )?(?:text|label|part number|serial number|fault code|screen|display|title|markings|meter reading|nameplate|handwriting|sign|book cover)\b"#,
+            #"\b(?:what (?:does|do) (?:this|that|these|those) (?:say|show|read|display)|whats (?:written|printed|displayed) (?:on|here)|whats on (?:the|my|this) (?:screen|table|bench|display)|what(?:s| is) (?:the )?(?:name|title) of (?:this|the) book)\b"#,
+            #"\b(?:what color is this|what colour is this|look at what)\b"#
+        ]
+        return patterns.contains { normalized.range(of: $0, options: .regularExpression) != nil }
+    }
+
     /// Turn a spoken photo command into a clean vision question for a model that already has
     /// the image attached. Removes "take a picture / photo" trigger wording so the model
     /// describes the image instead of protesting that it can't take photos.
     private func visionPromptFromCommand(_ command: String) -> String {
-        var s = command.lowercased()
+        var s = command
         // Only strip explicit photo-capture wording — that's what makes a VLM refuse ("I can't
         // take photos"). Do NOT strip politeness/filler ("would you", "right now", "of this"):
         // removing those mid-sentence mangled real questions ("what am I looking at right now"
@@ -1901,11 +1912,11 @@ final class VoiceAgentViewModel: ObservableObject {
             "take photo", "take picture", "capture a photo", "capture photo", "snap a photo",
             "snap a picture", "go ahead and take"
         ]
-        for t in triggers { s = s.replacingOccurrences(of: t, with: " ") }
+        for t in triggers { s = s.replacingOccurrences(of: t, with: " ", options: .caseInsensitive) }
         s = s.replacingOccurrences(of: "  ", with: " ").trimmingCharacters(in: .whitespacesAndNewlines)
         // Trim leftover connective prefixes left after removing the trigger ("...and tell me…").
         for prefix in ["and ", "of this ", "of ", "please "] {
-            while s.hasPrefix(prefix) { s = String(s.dropFirst(prefix.count)) }
+            while s.lowercased().hasPrefix(prefix) { s = String(s.dropFirst(prefix.count)) }
         }
         s = s.trimmingCharacters(in: CharacterSet(charactersIn: " ,.?!"))
         // Hermes is a full agent: the coaching below is for small vision models and would just
@@ -1916,7 +1927,7 @@ final class VoiceAgentViewModel: ObservableObject {
         if s.count < 3 {
             return "What is the main object in this image? Name it specifically and describe its key visible details in 2–3 sentences."
         }
-        return "Look closely at the image and answer specifically and concretely: \(s)"
+        return "Use the attached current image as visual evidence. Answer the exact question; distinguish visible facts from inference. For technical work, report legible markings or measurements faithfully, state uncertainties, and never invent a specification or hidden detail. If necessary, ask for a closer view or a measurement. Question: \(s)"
     }
 
     // MARK: - POV Recording
